@@ -26,13 +26,15 @@ The app is built from source on your machine, so Gatekeeper won't flag a downloa
 
 To upgrade, `git pull && ./install.sh`. Your settings are kept.
 
-## Menu bar
+## Menu bar and Settings
 
-- **Run Now**: sweep immediately.
-- **Pause / Resume Schedule**
-- **Open Archive Folder**
-- **Change Archive Location…**: you can also move the existing archive to the new location.
-- **Settings…**: choose what time the daily sweep runs.
+The menu bar menu shows the next and last sweep, and has **Run Now**, **Pause / Resume Schedule**, **Open Archive Folder** and **Settings…**.
+
+**Settings…** has three sections:
+
+- **Schedule**: turn automatic sweeps on or off, and pick the daily time.
+- **Archive**: change the archive location (you can also move the existing archive there), and turn the "Moved N files" notification on or off.
+- **Activity**: the last sweep and how many files it moved, with **Open Archive**, **Show Log** and **Run Now**.
 
 ## How scheduling works
 
@@ -61,5 +63,7 @@ To test the sweep without touching your real Desktop:
 ```sh
 DESKTOP_ARCHIVE_SRC=/tmp/fake-desktop DESKTOP_ARCHIVE_DEST=/tmp/fake-archive ./desktop-archive.sh
 ```
+
+To check the Settings layout without the menu bar, run `"/Applications/Desktop Archive.app/Contents/MacOS/DesktopArchive" --snapshot-settings /tmp/settings.png [--dark]`.
 
 Logs are written to `~/Library/Logs/desktop-archive.log` and `~/Library/Logs/desktop-archive-menu.log`.

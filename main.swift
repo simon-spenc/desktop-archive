@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 // Desktop Archive — one app, three modes:
 //   DesktopArchive            -> menu bar controller (started at login)
@@ -97,15 +98,32 @@ var scheduleLoaded: Bool {
 }
 
 /// Last "RUN" line from archive.log, e.g. "2026-09-17 12:20:02\tRUN\tmoved=46 skipped=0"
-func lastRunSummary() -> String {
+func lastRun() -> (date: Date, moved: Int)? {
     let logURL = URL(fileURLWithPath: archivePath).appendingPathComponent("archive.log")
-    guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return "Last run: none yet" }
-    guard let line = text.split(separator: "\n").last(where: { $0.contains("\tRUN\t") }) else { return "Last run: none yet" }
+    guard let text = try? String(contentsOf: logURL, encoding: .utf8),
+          let line = text.split(separator: "\n").last(where: { $0.contains("\tRUN\t") }) else { return nil }
     let parts = line.split(separator: "\t")
-    guard parts.count >= 3 else { return "Last run: unknown" }
-    let when = String(parts[0].dropLast(3))
-    let moved = parts[2].split(separator: " ").first.map { $0.replacingOccurrences(of: "moved=", with: "") } ?? "?"
-    return "Last run: \(when) · moved \(moved)"
+    guard parts.count >= 3 else { return nil }
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    guard let date = f.date(from: String(parts[0])) else { return nil }
+    let moved = parts[2].split(separator: " ").first.flatMap { Int($0.replacingOccurrences(of: "moved=", with: "")) } ?? 0
+    return (date, moved)
+}
+
+func lastRunDescription() -> String {
+    guard let r = lastRun() else { return "Not yet" }
+    let files = r.moved == 1 ? "1 file" : "\(r.moved) files"
+    return "\(formatTime(r.date, relativeDay: true)) · \(files)"
+}
+
+/// Read by desktop-archive.sh too (`defaults read com.simon.desktop-archive Notify`).
+let notifyKey = "Notify"
+var notifyEnabled: Bool { prefs.object(forKey: notifyKey) as? Bool ?? true }
+
+func abbreviate(_ path: String) -> String {
+    path.hasPrefix(home.path) ? "~" + path.dropFirst(home.path.count) : path
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -135,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         for text in ["Desktop Archive",
                      paused ? "Schedule: Paused" : "Schedule: Daily at " + formatTime(nextOccurrence()),
-                     sweeping ? "Sweeping…" : lastRunSummary(),
+                     sweeping ? "Sweeping…" : "Last run: " + lastRunDescription(),
                      "Archive: " + abbreviate(archivePath)] {
             let i = NSMenuItem(title: text, action: nil, keyEquivalent: "")
             i.isEnabled = false
@@ -150,7 +168,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item(paused ? "Resume Schedule" : "Pause Schedule", #selector(togglePause), "p"))
         menu.addItem(.separator())
         menu.addItem(item("Open Archive Folder", #selector(openArchive), "o"))
-        menu.addItem(item("Change Archive Location…", #selector(changeLocation), ""))
         menu.addItem(item("Settings…", #selector(openSettings), ","))
         menu.addItem(.separator())
         menu.addItem(item("Quit", #selector(quit), "q"))
@@ -162,32 +179,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return i
     }
 
-    func abbreviate(_ path: String) -> String {
-        path.hasPrefix(home.path) ? "~" + path.dropFirst(home.path.count) : path
-    }
-
     // ---- Actions ----
 
     @objc func runNow() {
         guard !sweeping else { return }
         sweeping = true
+        settings.refresh()
         DispatchQueue.global(qos: .userInitiated).async {
             let r = runSweep()
             DispatchQueue.main.async {
                 self.sweeping = false
+                self.settings.refresh()
                 if r.status != 0 { self.alert("The sweep reported a problem.", r.output) }
             }
         }
     }
 
-    @objc func togglePause() {
-        if scheduleLoaded {
-            let r = shell(["/bin/launchctl", "bootout", "gui/\(uid)/\(scheduleLabel)"])
-            if r.status != 0 { alert("Couldn't pause the schedule.", r.output) }
-        } else {
+    @objc func togglePause() { setScheduleEnabled(!scheduleLoaded) }
+
+    func setScheduleEnabled(_ on: Bool) {
+        if on == scheduleLoaded { return }
+        if on {
             let r = shell(["/bin/launchctl", "bootstrap", "gui/\(uid)", schedulePlist])
             if r.status != 0 { alert("Couldn't resume the schedule.", r.output) }
+        } else {
+            let r = shell(["/bin/launchctl", "bootout", "gui/\(uid)/\(scheduleLabel)"])
+            if r.status != 0 { alert("Couldn't pause the schedule.", r.output) }
         }
+        settings.refresh()
     }
 
     @objc func openArchive() {
@@ -251,65 +270,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // ---- Settings window ----
+    // ---- Settings window (SwiftUI) ----
 
+    lazy var settings: SettingsModel = SettingsModel(app: self)
     var settingsWindow: NSWindow?
-    var timePicker: NSDatePicker!
-    var nextRunLabel: NSTextField!
 
     @objc func openSettings() {
+        settings.refresh()
         if settingsWindow == nil {
-            let title = NSTextField(labelWithString: "Run the daily sweep at:")
-            timePicker = NSDatePicker()
-            timePicker.datePickerStyle = .textFieldAndStepper
-            timePicker.datePickerElements = .hourMinute
-            timePicker.target = self
-            timePicker.action = #selector(timeChanged(_:))
-            nextRunLabel = NSTextField(labelWithString: "")
-            nextRunLabel.textColor = .secondaryLabelColor
-            let tzNote = NSTextField(wrappingLabelWithString:
-                "Uses this Mac's current time zone, so the time stays the same when you travel. " +
-                "If the Mac is asleep at that time, the sweep runs when it wakes.")
-            tzNote.textColor = .secondaryLabelColor
-            tzNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-            tzNote.preferredMaxLayoutWidth = 300
-
-            let row = NSStackView(views: [title, timePicker])
-            row.orientation = .horizontal
-            let stack = NSStackView(views: [row, nextRunLabel, tzNote])
-            stack.orientation = .vertical
-            stack.alignment = .leading
-            stack.spacing = 10
-            stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-
-            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            let host = NSHostingController(rootView: SettingsView(model: settings))
+            let w = NSWindow(contentViewController: host)
             w.title = "Desktop Archive Settings"
+            w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
-            w.contentView = stack
-            w.setContentSize(stack.fittingSize)
+            w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+            w.standardWindowButton(.zoomButton)?.isHidden = true
             settingsWindow = w
+            w.center()
         }
-        timePicker.dateValue = Calendar.current.date(bySettingHour: sweepHour, minute: sweepMinute, second: 0, of: Date()) ?? Date()
-        updateNextRunLabel()
         NSApp.activate(ignoringOtherApps: true)
-        settingsWindow?.center()
         settingsWindow?.makeKeyAndOrderFront(nil)
+        // Don't open with the hour field selected.
+        DispatchQueue.main.async { self.settingsWindow?.makeFirstResponder(nil) }
     }
 
-    @objc func timeChanged(_ picker: NSDatePicker) {
-        let c = Calendar.current.dateComponents([.hour, .minute], from: picker.dateValue)
-        prefs.set(c.hour ?? 16, forKey: hourKey)
-        prefs.set(c.minute ?? 0, forKey: minuteKey)
-        // The new time applies from now on: don't fire immediately just because it's earlier than the old one.
-        prefs.set(Date(), forKey: lastScheduledKey)
-        prefs.synchronize()
-        updateNextRunLabel()
-    }
-
-    func updateNextRunLabel() {
-        nextRunLabel.stringValue = scheduleLoaded
-            ? "Next sweep: " + formatTime(nextOccurrence(), relativeDay: true)
-            : "Schedule is paused (resume it from the menu)."
+    @objc func showLog() {
+        let log = URL(fileURLWithPath: archivePath).appendingPathComponent("archive.log")
+        if FileManager.default.fileExists(atPath: log.path) {
+            NSWorkspace.shared.open(log)
+        } else {
+            alert("No log yet.", "The log is created after the first sweep.")
+        }
     }
 
     @objc func quit() { NSApp.terminate(nil) }
@@ -321,6 +312,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.informativeText = info
         a.runModal()
     }
+}
+
+// ---- Settings UI ----
+
+final class SettingsModel: ObservableObject {
+    unowned let app: AppDelegate
+    @Published var scheduleOn = true
+    @Published var time = Date()
+    @Published var notify = true
+    @Published var location = ""
+    @Published var lastRunText = ""
+    @Published var sweeping = false
+
+    init(app: AppDelegate) { self.app = app }
+
+    func refresh() {
+        scheduleOn = scheduleLoaded
+        time = Calendar.current.date(bySettingHour: sweepHour, minute: sweepMinute, second: 0, of: Date()) ?? Date()
+        notify = notifyEnabled
+        location = archivePath
+        lastRunText = lastRunDescription()
+        sweeping = app.sweeping
+    }
+
+    var nextRunText: String {
+        scheduleOn
+            ? "Next sweep \(formatTime(nextOccurrence(), relativeDay: true).lowercasedFirst). Follows this Mac's time zone, and catches up after sleep."
+            : "Automatic sweeps are off. Use Run Now, or the menu bar, to sweep by hand."
+    }
+
+    func setSchedule(_ on: Bool) { app.setScheduleEnabled(on) }
+
+    func setTime(_ date: Date) {
+        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+        prefs.set(c.hour ?? 16, forKey: hourKey)
+        prefs.set(c.minute ?? 0, forKey: minuteKey)
+        // The new time applies from now on: don't fire immediately just because it's earlier than the old one.
+        prefs.set(Date(), forKey: lastScheduledKey)
+        prefs.synchronize()
+        time = date
+    }
+
+    func setNotify(_ on: Bool) {
+        prefs.set(on, forKey: notifyKey)
+        prefs.synchronize()
+        notify = on
+    }
+}
+
+extension String {
+    var lowercasedFirst: String { prefix(1).lowercased() + dropFirst() }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Sweep the Desktop automatically",
+                       isOn: Binding(get: { model.scheduleOn }, set: { model.setSchedule($0) }))
+                DatePicker("Every day at",
+                           selection: Binding(get: { model.time }, set: { model.setTime($0) }),
+                           displayedComponents: .hourAndMinute)
+                    .disabled(!model.scheduleOn)
+            } header: {
+                Text("Schedule")
+            } footer: {
+                Text(model.nextRunText)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Archive") {
+                LabeledContent("Location") {
+                    HStack(spacing: 8) {
+                        Text(abbreviate(model.location))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                            .help(model.location)
+                        Button("Change…") { model.app.changeLocation(); model.refresh() }
+                    }
+                }
+                Toggle("Notify me after each sweep",
+                       isOn: Binding(get: { model.notify }, set: { model.setNotify($0) }))
+            }
+
+            Section("Activity") {
+                LabeledContent("Last sweep", value: model.sweeping ? "Sweeping…" : model.lastRunText)
+                HStack {
+                    Button("Open Archive") { model.app.openArchive() }
+                    Button("Show Log") { model.app.showLog() }
+                    Spacer()
+                    Button("Run Now") { model.app.runNow() }
+                        .disabled(model.sweeping)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// Dev aid: render the Settings window to a PNG without the menu bar (no UI permissions needed).
+//   DesktopArchive --snapshot-settings /tmp/settings.png [--dark]
+if let i = CommandLine.arguments.firstIndex(of: "--snapshot-settings"), i + 1 < CommandLine.arguments.count {
+    let out = CommandLine.arguments[i + 1]
+    let d = AppDelegate()
+    d.openSettings()
+    if CommandLine.arguments.contains("--dark") { d.settingsWindow?.appearance = NSAppearance(named: .darkAqua) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    if let view = d.settingsWindow?.contentView?.superview,   // include the title bar
+       let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    }
+    exit(0)
 }
 
 let app = NSApplication.shared

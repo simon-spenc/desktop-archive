@@ -23,7 +23,7 @@ fi
 echo "Building…"
 BUILD="$(mktemp -d)/Desktop Archive.app"
 mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources"
-xcrun swiftc -swift-version 5 -O -framework AppKit -o "$BUILD/Contents/MacOS/DesktopArchive" main.swift
+xcrun swiftc -swift-version 5 -O -framework AppKit -framework SwiftUI -o "$BUILD/Contents/MacOS/DesktopArchive" main.swift
 cp Info.plist "$BUILD/Contents/Info.plist"
 cp desktop-archive.sh "$BUILD/Contents/Resources/desktop-archive.sh"
 chmod +x "$BUILD/Contents/Resources/desktop-archive.sh"

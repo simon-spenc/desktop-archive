@@ -15,7 +15,11 @@ if [ -z "$DEST" ]; then
   DEST="$(defaults read com.simon.desktop-archive ArchivePath 2>/dev/null || true)"
   [ -z "$DEST" ] && DEST="$HOME/Documents/Desktop Archive"
 fi
-NOTIFY="${DESKTOP_ARCHIVE_NOTIFY:-1}"
+NOTIFY="${DESKTOP_ARCHIVE_NOTIFY:-}"
+if [ -z "$NOTIFY" ]; then
+  # Toggled in Settings; stored in com.simon.desktop-archive Notify. Default on.
+  NOTIFY="$(defaults read com.simon.desktop-archive Notify 2>/dev/null || echo 1)"
+fi
 LOG="$DEST/archive.log"
 
 mkdir -p "$DEST"
